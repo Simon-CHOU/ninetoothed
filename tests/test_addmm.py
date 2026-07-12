@@ -33,9 +33,10 @@ def arrangement(
 
 
 def application(input, mat1, mat2, beta, alpha, output):
-    matmul_output = ntl.zeros(output.shape, dtype=ntl.float32)
-    matmul.application(mat1, mat2, matmul_output)
-    output = beta * input + alpha * matmul_output
+    accumulator = ntl.zeros(output.shape, dtype=ntl.float32)
+    for k in range(mat1.shape[0]):
+        accumulator += ntl.dot(mat1[k], mat2[k])
+    output = beta * input + alpha * accumulator
 
 
 def addmm(input, mat1, mat2, beta=1, alpha=1):

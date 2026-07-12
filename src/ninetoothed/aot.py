@@ -1,5 +1,6 @@
 import ast
 import ctypes
+import itertools
 import pathlib
 import re
 import shutil
@@ -13,7 +14,6 @@ import ninetoothed.naming as naming
 from ninetoothed.generation import CACHE_DIR, CodeGenerator
 from ninetoothed.tensor import Tensor
 from ninetoothed.utils import calculate_default_configs
-
 
 def aot(
     func,
@@ -352,20 +352,43 @@ def _enumerate_variant_specs(launch_arg_names, tensors, find_tensor):
 
     base_combo = tuple(dims[0] for dims in per_tensor_dims)
     combos = [base_combo] if any(dim is not None for dim in base_combo) else []
+    option_indices = [
+        i for i, dims in enumerate(per_tensor_dims) if len(dims) > 1 and dims[0] is not None
+    ]
 
-    for i, dims in enumerate(per_tensor_dims):
-        if len(dims) <= 1:
-            continue
+    if len(option_indices) <= 3:
+        max_num_changed_tensors = min(2, len(option_indices))
 
-        for alternative_dim in dims[1:]:
-            if alternative_dim is None:
-                continue
+        for num_changed_tensors in range(1, max_num_changed_tensors + 1):
+            for indices in itertools.combinations(option_indices, num_changed_tensors):
+                dim_options = [per_tensor_dims[index][1:] for index in indices]
 
-            combo = list(base_combo)
-            combo[i] = alternative_dim
-            combos.append(tuple(combo))
+                for changed_dims in itertools.product(*dim_options):
+                    combo = list(base_combo)
 
-    dim_specs = tuple(_spec_from_combo(combo) for combo in combos) + ((),)
+                    for index, dim in zip(indices, changed_dims):
+                        combo[index] = dim
+
+                    combos.append(tuple(combo))
+    else:
+        for i in option_indices:
+            for alternative_dim in per_tensor_dims[i][1:]:
+                combo = list(base_combo)
+                combo[i] = alternative_dim
+                combos.append(tuple(combo))
+
+    seen = set()
+    dim_specs = []
+
+    for combo in combos:
+        spec = _spec_from_combo(combo)
+
+        if spec not in seen:
+            seen.add(spec)
+            dim_specs.append(spec)
+
+    dim_specs.append(())
+    dim_specs = tuple(dim_specs)
 
     specs = []
 
@@ -423,6 +446,60 @@ def _enumerate_variant_specs(launch_arg_names, tensors, find_tensor):
     )
 
     return specs
+
+
+def _enumerate_dim_specs(
+    launch_arg_names,
+    per_tensor_dims,
+    max_joint_alternatives=2,
+    max_joint_tensors=3,
+):
+    # Keep the helper for focused tests, but mirror the inline production logic.
+    def _spec_from_combo(combo):
+        return tuple(
+            (name, dim) for name, dim in zip(launch_arg_names, combo) if dim is not None
+        )
+
+    base_combo = tuple(dims[0] for dims in per_tensor_dims)
+    combos = [base_combo] if any(dim is not None for dim in base_combo) else []
+    option_indices = [
+        i for i, dims in enumerate(per_tensor_dims) if len(dims) > 1 and dims[0] is not None
+    ]
+
+    if len(option_indices) <= max_joint_tensors:
+        max_num_changed_tensors = min(max_joint_alternatives, len(option_indices))
+
+        for num_changed_tensors in range(1, max_num_changed_tensors + 1):
+            for indices in itertools.combinations(option_indices, num_changed_tensors):
+                dim_options = [per_tensor_dims[index][1:] for index in indices]
+
+                for changed_dims in itertools.product(*dim_options):
+                    combo = list(base_combo)
+
+                    for index, dim in zip(indices, changed_dims):
+                        combo[index] = dim
+
+                    combos.append(tuple(combo))
+    else:
+        for i in option_indices:
+            for alternative_dim in per_tensor_dims[i][1:]:
+                combo = list(base_combo)
+                combo[i] = alternative_dim
+                combos.append(tuple(combo))
+
+    seen = set()
+    dim_specs = []
+
+    for combo in combos:
+        spec = _spec_from_combo(combo)
+
+        if spec not in seen:
+            seen.add(spec)
+            dim_specs.append(spec)
+
+    dim_specs.append(())
+
+    return tuple(dim_specs)
 
 
 def _per_tensor_dim_options(launch_arg_names, tensors, find_tensor):

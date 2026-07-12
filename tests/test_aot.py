@@ -108,7 +108,6 @@ def test_addmm(m, n, k, dtype, device, ninetoothed_dtype, atol):
     kernel(input, mat1, mat2, beta, alpha, output)
 
     expected = torch.addmm(input, mat1, mat2, beta=beta, alpha=alpha)
-
     assert torch.allclose(output, expected, atol=atol)
 
 
@@ -388,6 +387,152 @@ def test_overflow_terms():
         "input.shape[1] > 2147483647ULL",
         "input.strides[1] > 2147483647LL",
         "input.strides[1] < -2147483648LL",
+    )
+
+
+def test_enumerate_dim_specs_includes_joint_specs():
+    launch_arg_names = ("input", "other", "output")
+    per_tensor_dims = ((1, 0), (1, 0), (1, 0))
+
+    specs = ninetoothed.aot._enumerate_dim_specs(launch_arg_names, per_tensor_dims)
+
+    assert (("input", 1), ("other", 1), ("output", 1)) in specs
+    assert (("input", 0), ("other", 1), ("output", 1)) in specs
+    assert (("input", 0), ("other", 0), ("output", 1)) in specs
+    assert () in specs
+
+
+def test_enumerate_variant_specs_keeps_joint_specs_and_fallback():
+    input = Tensor(2, dtype=ninetoothed.float16, name="input")
+    output = Tensor(2, dtype=ninetoothed.float16, name="output")
+    tensors = (input, output)
+
+    def _find_tensor_by_source_name(tensors, name):
+        for tensor in tensors:
+            if tensor.source.name == name:
+                return tensor
+
+        return None
+
+    variant_specs = ninetoothed.aot._enumerate_variant_specs(
+        ("input", "output"), tensors, _find_tensor_by_source_name
+    )
+
+    assert any(
+        divisibility_spec == ()
+        and contiguity_spec == ()
+        for _, divisibility_spec, contiguity_spec, _, _ in variant_specs
+    )
+    assert any(
+        divisibility_spec == (("input", 0), ("output", 0))
+        and contiguity_spec == (("input", 0), ("output", 0))
+        for _, divisibility_spec, contiguity_spec, _, _ in variant_specs
+    )
+    assert variant_specs[-1][1:] == (
+        (),
+        (),
+        ninetoothed.dtype.int64,
+        ninetoothed.dtype.int64,
+    )
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_aot_generated_source_contains_specialized_variants(device, tmp_path):
+    kernel_name = f"aot_source_variants{_generate_kernel_name_suffix()}"
+    output_dir = tmp_path / kernel_name
+    launch_arg_names = ("input", "output")
+    tensor_ndims = (2, 2)
+    base_spec = (("input", 1), ("output", 1))
+    alt_spec = (("input", 0), ("output", 0))
+
+    _make_copy_kernel(kernel_name, output_dir, device)
+
+    dispatcher_source = (output_dir / f"{kernel_name}.cpp").read_text()
+    base_suffix = ninetoothed.aot._variant_suffix(
+        base_spec,
+        base_spec,
+        launch_arg_names,
+        tensor_ndims,
+        size_type=ninetoothed.dtype.int32,
+        stride_type=ninetoothed.dtype.int32,
+    )
+    alt_suffix = ninetoothed.aot._variant_suffix(
+        alt_spec,
+        alt_spec,
+        launch_arg_names,
+        tensor_ndims,
+        size_type=ninetoothed.dtype.int32,
+        stride_type=ninetoothed.dtype.int32,
+    )
+    fallback_suffix = ninetoothed.aot._variant_suffix(
+        (),
+        (),
+        launch_arg_names,
+        tensor_ndims,
+        size_type=ninetoothed.dtype.int64,
+        stride_type=ninetoothed.dtype.int64,
+    )
+
+    assert f"launch_{kernel_name}_{base_suffix}" in dispatcher_source
+    assert f"launch_{kernel_name}_{alt_suffix}" in dispatcher_source
+    assert f"launch_{kernel_name}_{fallback_suffix}" in dispatcher_source
+    assert (
+        "if (input.shape[1] % 16 == 0 && output.shape[1] % 16 == 0 "
+        "&& input.strides[1] == 1 && output.strides[1] == 1)"
+    ) in dispatcher_source
+
+
+@pytest.mark.parametrize("device", get_available_devices())
+def test_aot_specialization_and_fallback_correctness(device, tmp_path):
+    kernel_name = f"aot_correctness_variants{_generate_kernel_name_suffix()}"
+    output_dir = tmp_path / kernel_name
+    kernel = _make_copy_kernel(kernel_name, output_dir, device)
+
+    contiguous_input = torch.randn((32, 48), dtype=torch.float32, device=device)
+    contiguous_output = torch.empty_like(contiguous_input)
+    kernel(contiguous_input, contiguous_output)
+    assert torch.allclose(contiguous_output, contiguous_input)
+
+    transposed_input = torch.randn((48, 32), dtype=torch.float32, device=device).t()
+    transposed_output = torch.empty((48, 32), dtype=torch.float32, device=device).t()
+    kernel(transposed_input, transposed_output)
+    assert torch.allclose(transposed_output, transposed_input)
+
+    non_divisible_input = torch.randn((31, 47), dtype=torch.float32, device=device)
+    non_divisible_output = torch.empty_like(non_divisible_input)
+    kernel(non_divisible_input, non_divisible_output)
+    assert torch.allclose(non_divisible_output, non_divisible_input)
+
+    non_contiguous_input = torch.randn((64, 96), dtype=torch.float32, device=device)[
+        ::2, ::2
+    ]
+    non_contiguous_output = torch.empty((64, 96), dtype=torch.float32, device=device)[
+        ::2, ::2
+    ]
+    kernel(non_contiguous_input, non_contiguous_output)
+    assert torch.allclose(non_contiguous_output, non_contiguous_input)
+
+
+def _make_copy_kernel(kernel_name, output_dir, device):
+    def _arrangement(input, output):
+        return input.tile((16, 16)), output.tile((16, 16))
+
+    def _application(input, output):
+        output = input  # noqa: F841
+
+    tensors = (
+        Tensor(2, dtype=ninetoothed.float32, name="input"),
+        Tensor(2, dtype=ninetoothed.float32, name="output"),
+    )
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    return ninetoothed.make(
+        _arrangement,
+        _application,
+        tensors,
+        caller=device,
+        kernel_name=kernel_name,
+        output_dir=output_dir,
     )
 
 
